@@ -1,431 +1,339 @@
-use std::fs;
 use eframe::egui;
 
-mod embedder;
-mod analyzers;
+mod llm_client;
+mod journal_entry;
 
-use embedder::MiniLMEmbedder;
-use analyzers::{Anchors, SemanticAnalyzer, ChunkAnalysis, DocumentAnalysis};
+use llm_client::LLMClient;
+use journal_entry::JournalEntry;
 
 fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([800.0, 600.0])
-            .with_min_inner_size([600.0, 400.0]),
+            .with_inner_size([900.0, 700.0])
+            .with_min_inner_size([700.0, 500.0]),
         ..Default::default()
     };
     
     eframe::run_native(
-        "MiniLM Embedding Demo",
+        "AI Journaling Companion",
         native_options,
-        Box::new(|cc| Box::new(MyApp::new(cc))),
+        Box::new(|cc| Box::new(JournalApp::new(cc))),
     )
 }
 
-struct MyApp {
-    file_path: Option<String>,
-    file_content: String,
-    chunks: Vec<String>,
-    embeddings: Vec<Vec<f32>>,
-    is_processing: bool,
+struct JournalApp {
+    // User input
+    user_text: String,
+    
+    // LLM client
+    llm_client: Option<LLMClient>,
+    
+    // Current entry
+    current_entry: Option<JournalEntry>,
+    
+    // State
+    llm_connected: bool,
+    checking_connection: bool,
+    analyzing: bool,
+    generating_response: bool,
+    
+    // Settings
+    selected_model: String,
+    available_models: Vec<String>,
+    
+    // Messages
+    status_message: Option<String>,
     error_message: Option<String>,
-    words_per_chunk: usize,
-    embedder: Option<MiniLMEmbedder>,
-    model_loading: bool,
-    model_loaded: bool,
-    anchors: Option<Anchors>,
-    chunk_analyses: Vec<ChunkAnalysis>,
-    doc_analysis: Option<DocumentAnalysis>,
-    emotion_threshold: f32,
-    theme_threshold: f32,
 }
 
-impl MyApp {
+impl JournalApp {
     fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         Self {
-            file_path: None,
-            file_content: String::new(),
-            chunks: Vec::new(),
-            embeddings: Vec::new(),
-            is_processing: false,
+            user_text: String::new(),
+            llm_client: None,
+            current_entry: None,
+            llm_connected: false,
+            checking_connection: false,
+            analyzing: false,
+            generating_response: false,
+            selected_model: "llama3.2:3b".to_string(),
+            available_models: vec![
+                "llama3.2:1b".to_string(),
+                "llama3.2:3b".to_string(),
+                "llama3.1:8b".to_string(),
+                "phi3:mini".to_string(),
+                "gemma2:2b".to_string(),
+            ],
+            status_message: None,
             error_message: None,
-            words_per_chunk: 50,
-            embedder: None,
-            model_loading: false,
-            model_loaded: false,
-            anchors: None,
-            chunk_analyses: Vec::new(),
-            doc_analysis: None,
-            emotion_threshold: 0.20,
-            theme_threshold: 0.30,
         }
     }
     
-    fn load_model(&mut self) {
-        self.model_loading = true;
+    fn connect_to_ollama(&mut self) {
+        self.checking_connection = true;
         self.error_message = None;
         
-        match MiniLMEmbedder::new() {
-            Ok(embedder) => {
-                // Create anchors
-                match embedder.create_anchors() {
-                    Ok(anchors) => {
-                        self.anchors = Some(anchors);
-                        self.embedder = Some(embedder);
-                        self.model_loaded = true;
-                        self.error_message = Some("✅ Model and anchors loaded successfully!".to_string());
+        let llm = LLMClient::new(&self.selected_model);
+        
+        match llm.check_connection() {
+            Ok(true) => {
+                // Try to get actual available models
+                if let Ok(models) = llm.list_models() {
+                    if !models.is_empty() {
+                        self.available_models = models;
+                        
+                        // Set first model as selected if current not available
+                        if !self.available_models.contains(&self.selected_model) {
+                            self.selected_model = self.available_models[0].clone();
+                        }
                     }
-                    Err(e) => {
-                        self.error_message = Some(format!("Failed to create anchors: {}", e));
-                    }
                 }
+                
+                self.llm_client = Some(llm);
+                self.llm_connected = true;
+                self.status_message = Some("✅ Connected to Ollama! Ready to journal.".to_string());
             }
-            Err(e) => {
-                self.error_message = Some(format!("Failed to load model: {}", e));
+            Ok(false) | Err(_) => {
+                self.error_message = Some(
+                    "❌ Can't connect to Ollama.\n\
+                    Make sure Ollama is running.\n\
+                    It should start automatically, or run: ollama serve".to_string()
+                );
             }
         }
         
-        self.model_loading = false;
+        self.checking_connection = false;
     }
     
-    fn pick_file(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Text files", &["txt", "md", "rs", "py", "js"])
-            .pick_file()
-        {
-            self.file_path = Some(path.to_string_lossy().to_string());
+    fn analyze_and_respond(&mut self) {
+        if self.user_text.trim().is_empty() {
+            self.error_message = Some("Please write something first!".to_string());
+            return;
+        }
+        
+        if let Some(llm) = &self.llm_client {
+            self.analyzing = true;
+            self.error_message = None;
+            self.status_message = Some("🔍 Analyzing your entry...".to_string());
             
-            match fs::read_to_string(&path) {
-                Ok(content) => {
-                    self.file_content = content;
-                    self.error_message = None;
-                }
-                Err(e) => {
-                    self.error_message = Some(format!("Failed to read file: {}", e));
-                }
-            }
-        }
-    }
-    
-    fn chunk_text(&mut self, words_per_chunk: usize) {
-        self.chunks.clear();
-        
-        let words: Vec<&str> = self.file_content.split_whitespace().collect();
-        let mut start = 0;
-        
-        while start < words.len() {
-            let end = (start + words_per_chunk).min(words.len());
-            let chunk = words[start..end].join(" ");
-            self.chunks.push(chunk);
-            start = end;
-        }
-        
-        println!("Created {} chunks", self.chunks.len());
-    }
-    
-    fn generate_embeddings(&mut self) {
-        if let Some(embedder) = &self.embedder {
-            self.is_processing = true;
-            self.embeddings.clear();
+            // Create entry
+            let mut entry = JournalEntry::new(self.user_text.clone());
             
-            match embedder.embed_batch(&self.chunks) {
-                Ok(embeddings) => {
-                    self.embeddings = embeddings;
-                    self.error_message = Some(format!("✅ Generated {} embeddings", self.embeddings.len()));
-                    println!("Successfully generated {} embeddings", self.embeddings.len());
+            // Step 1: Analyze sentiment and emotions
+            match llm.analyze_entry(&self.user_text) {
+                Ok(analysis) => {
+                    entry.analysis = Some(analysis.clone());
+                    self.status_message = Some("✅ Analysis complete! Generating response...".to_string());
                     
-                    // Automatically run analysis after embedding
-                    self.analyze_chunks();
+                    // Step 2: Generate empathetic response
+                    self.generating_response = true;
+                    
+                    match llm.generate_response(&self.user_text, &analysis) {
+                        Ok(response) => {
+                            entry.ai_response = Some(response);
+                            self.status_message = Some("✅ Ready!".to_string());
+                        }
+                        Err(e) => {
+                            self.error_message = Some(format!("Failed to generate response: {}", e));
+                        }
+                    }
+                    
+                    self.generating_response = false;
                 }
                 Err(e) => {
-                    self.error_message = Some(format!("Failed to generate embeddings: {}", e));
+                    self.error_message = Some(format!("Analysis failed: {}", e));
                 }
             }
             
-            self.is_processing = false;
-        } else {
-            self.error_message = Some("Please load the model first!".to_string());
+            self.current_entry = Some(entry);
+            self.analyzing = false;
         }
     }
     
-    fn analyze_chunks(&mut self) {
-        if let Some(anchors) = &self.anchors {
-            println!("Analyzing chunks...");
-            self.chunk_analyses = SemanticAnalyzer::analyze_all_chunks(&self.embeddings, anchors);
-            self.doc_analysis = Some(DocumentAnalysis::from_chunks(&self.chunk_analyses));
-            println!("Analysis complete!");
-        }
+    fn clear_entry(&mut self) {
+        self.user_text.clear();
+        self.current_entry = None;
+        self.status_message = None;
+        self.error_message = None;
     }
 }
 
-impl eframe::App for MyApp {
+impl eframe::App for JournalApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("📚 MiniLM-L6-v2 Embedding Demo");
+            ui.heading("✍️ AI Journaling Companion");
+            ui.add_space(5.0);
+            ui.label("Write your thoughts, and get empathetic AI responses");
             ui.separator();
             
-            // Model loading section
-            ui.horizontal(|ui| {
-                if !self.model_loaded {
-                    if ui.button("🔧 Load MiniLM Model").clicked() && !self.model_loading {
-                        self.load_model();
-                    }
-                    if self.model_loading {
-                        ui.spinner();
-                        ui.label("Loading model...");
-                    }
-                } else {
-                    ui.colored_label(egui::Color32::GREEN, "✅ Model Ready");
-                }
-            });
-            
-            ui.separator();
-            
-            // File selection (only enabled if model is loaded)
-            ui.add_enabled_ui(self.model_loaded, |ui| {
-                if ui.button("📂 Select Text File").clicked() {
-                    self.pick_file();
-                }
+            // Connection section
+            if !self.llm_connected {
+                ui.horizontal(|ui| {
+                    ui.label("Model:");
+                    egui::ComboBox::from_id_source("model_selector")
+                        .selected_text(&self.selected_model)
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for model in &self.available_models {
+                                ui.selectable_value(&mut self.selected_model, model.clone(), model);
+                            }
+                        });
+                });
                 
-                if let Some(path) = &self.file_path {
-                    ui.label(format!("📄 Selected: {}", path));
-                    ui.horizontal(|ui| {
-                        ui.label(format!("Size: {} chars", self.file_content.len()));
-                        ui.label(format!("Words: {}", self.file_content.split_whitespace().count()));
+                ui.horizontal(|ui| {
+                    if ui.button("🔌 Connect to Ollama").clicked() && !self.checking_connection {
+                        self.connect_to_ollama();
+                    }
+                    if self.checking_connection {
+                        ui.spinner();
+                        ui.label("Connecting...");
+                    }
+                });
+                
+                ui.separator();
+                
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(40, 40, 50))
+                    .inner_margin(10.0)
+                    .rounding(5.0)
+                    .show(ui, |ui| {
+                        ui.label("📋 Setup Instructions:");
+                        ui.label("1. Make sure Ollama is installed");
+                        ui.label("2. Ollama should start automatically");
+                        ui.label("3. Download a model: ollama pull llama3.2:3b");
+                        ui.label("4. Click 'Connect to Ollama' above");
                     });
-                    
-                    // Chunking controls
+                
+            } else {
+                // Connected - show journal interface
+                ui.horizontal(|ui| {
+                    ui.colored_label(egui::Color32::GREEN, "✅ Connected");
                     ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label("Split into chunks of");
-                        ui.add(egui::DragValue::new(&mut self.words_per_chunk).speed(1).clamp_range(10..=200));
-                        ui.label("words");
-                    });
+                    ui.label(format!("Model: {}", self.selected_model));
                     
-                    if ui.button("✂️ Create Chunks").clicked() {
-                        self.chunk_text(self.words_per_chunk);
+                    if ui.small_button("Change Model").clicked() {
+                        self.llm_connected = false;
+                        self.llm_client = None;
+                    }
+                });
+                
+                ui.separator();
+                
+                // Journal input area
+                ui.label("📝 What's on your mind?");
+                let text_edit = egui::TextEdit::multiline(&mut self.user_text)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(10)
+                    .hint_text("Write about your feelings, thoughts, experiences, or anything you want to explore...");
+                ui.add(text_edit);
+                
+                ui.add_space(5.0);
+                
+                ui.horizontal(|ui| {
+                    let can_analyze = !self.analyzing && !self.generating_response && !self.user_text.trim().is_empty();
+                    
+                    if ui.add_enabled(can_analyze, egui::Button::new("💬 Analyze & Respond")).clicked() {
+                        self.analyze_and_respond();
                     }
                     
-                    // Embedding controls
-                    if !self.chunks.is_empty() {
-                        ui.label(format!("✅ Created {} text chunks", self.chunks.len()));
-                        ui.separator();
-                        
-                        ui.horizontal(|ui| {
-                            if ui.button("🧬 Generate Embeddings").clicked() && !self.is_processing {
-                                self.generate_embeddings();
-                            }
-                            if self.is_processing {
-                                ui.spinner();
-                                ui.label("Processing...");
-                            }
-                        });
+                    if self.current_entry.is_some() {
+                        if ui.button("🗑️ Clear").clicked() {
+                            self.clear_entry();
+                        }
                     }
                     
-                    // Embeddings view
-                    if !self.embeddings.is_empty() {
-                        ui.separator();
-                        ui.heading("📊 Embeddings Generated");
-                        ui.label(format!("Total: {}", self.embeddings.len()));
-                        ui.label(format!("Dimension: {} (all-MiniLM-L6-v2 standard)", self.embeddings[0].len()));
+                    if self.analyzing || self.generating_response {
+                        ui.spinner();
+                        if self.analyzing {
+                            ui.label("Analyzing...");
+                        } else {
+                            ui.label("Generating response...");
+                        }
+                    }
+                });
+                
+                // Analysis display
+                if let Some(entry) = &self.current_entry {
+                    ui.separator();
+                    
+                    if let Some(analysis) = &entry.analysis {
+                        ui.heading("📊 Understanding");
                         
-                        egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
-                            ui.collapsing("First embedding vector", |ui| {
-                                ui.code(format!("{:.4?}", self.embeddings[0].iter().take(12).collect::<Vec<_>>()));
-                                if self.embeddings[0].len() > 12 {
-                                    ui.label("... (truncated)");
-                                }
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(45, 45, 55))
+                            .inner_margin(10.0)
+                            .rounding(5.0)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Sentiment:");
+                                    let color = match analysis.sentiment.as_str() {
+                                        "positive" => egui::Color32::GREEN,
+                                        "negative" => egui::Color32::RED,
+                                        _ => egui::Color32::GRAY,
+                                    };
+                                    ui.colored_label(
+                                        color,
+                                        format!("{} ({:.0}%)", 
+                                            analysis.sentiment.to_uppercase(), 
+                                            analysis.sentiment_score * 100.0
+                                        )
+                                    );
+                                });
+                                
+                                ui.horizontal(|ui| {
+                                    ui.label("Emotions:");
+                                    for emotion in &analysis.emotions {
+                                        ui.label(format!("• {}", emotion));
+                                    }
+                                });
+                                
+                                ui.horizontal(|ui| {
+                                    ui.label("Topic:");
+                                    ui.label(&analysis.brief_summary);
+                                });
                             });
-                            
-                            ui.collapsing("First chunk text", |ui| {
-                                let preview = if self.chunks[0].len() > 200 {
-                                    format!("{}...", &self.chunks[0][..200])
-                                } else {
-                                    self.chunks[0].clone()
-                                };
-                                ui.label(preview);
-                            });
-                        });
+                    }
+                    
+                    // AI Response display
+                    if let Some(response) = &entry.ai_response {
+                        ui.add_space(10.0);
+                        ui.heading("🤖 AI Response");
                         
-                        // Similarity comparison
-                        if self.embeddings.len() > 1 {
-                            ui.separator();
-                            ui.label("Similarity between first two chunks:");
-                            if let Some(embedder) = &self.embedder {
-                                let sim = embedder.cosine_similarity(&self.embeddings[0], &self.embeddings[1]);
-                                ui.add(
-                                    egui::ProgressBar::new(sim.max(0.0).min(1.0))
-                                        .text(format!("Cosine similarity: {:.1}%", sim * 100.0))
-                                        .desired_width(300.0)
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(40, 50, 60))
+                            .inner_margin(15.0)
+                            .rounding(8.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(response)
+                                        .size(15.0)
+                                        .color(egui::Color32::from_rgb(220, 220, 230))
                                 );
-                            }
-                        }
+                            });
                         
-                        ui.separator();
-                        if ui.button("🗑️ Clear All").clicked() {
-                            self.chunks.clear();
-                            self.embeddings.clear();
-                            self.chunk_analyses.clear();
-                            self.doc_analysis = None;
-                        }
+                        ui.add_space(10.0);
+                        ui.label("💡 Continue writing to explore these thoughts further...");
                     }
-                    
-                    // Analysis Results
-                    if !self.chunk_analyses.is_empty() {
-                        ui.separator();
-                        ui.heading("🔍 Semantic Analysis Results");
-                        
-                        // Document-level summary
-                        if let Some(doc_analysis) = &self.doc_analysis {
-                            ui.separator();
-                            ui.label("📊 Document Overview:");
-                            
-                            egui::Grid::new("doc_stats")
-                                .striped(true)
-                                .show(ui, |ui| {
-                                    ui.label("Chunks analyzed:");
-                                    ui.label(format!("{}", doc_analysis.chunk_count));
-                                    ui.end_row();
-                                    
-                                    ui.label("Overall sentiment:");
-                                    let sent = &doc_analysis.overall_sentiment;
-                                    ui.label(format!("{} ({:.1}%)", 
-                                        sent.dominant(), 
-                                        sent.confidence() * 100.0
-                                    ));
-                                    ui.end_row();
-                                    
-                                    ui.label("Sentiment breakdown:");
-                                    ui.horizontal(|ui| {
-                                        ui.colored_label(egui::Color32::GREEN, 
-                                            format!("Pos: {:.1}%", sent.positive * 100.0));
-                                        ui.colored_label(egui::Color32::RED, 
-                                            format!("Neg: {:.1}%", sent.negative * 100.0));
-                                        ui.colored_label(egui::Color32::GRAY, 
-                                            format!("Neu: {:.1}%", sent.neutral * 100.0));
-                                    });
-                                    ui.end_row();
-                                    
-                                    let (emotion, score) = doc_analysis.overall_emotion.dominant();
-                                    ui.label("Dominant emotion:");
-                                    ui.label(format!("{} ({:.1}%)", emotion, score * 100.0));
-                                    ui.end_row();
-                                    
-                                    ui.label("Top themes:");
-                                    ui.vertical(|ui| {
-                                        for (theme, score) in doc_analysis.theme_distribution.iter().take(3) {
-                                            ui.label(format!("• {} ({:.1}%)", theme, score * 100.0));
-                                        }
-                                    });
-                                    ui.end_row();
-                                });
-                        }
-                        
-                        ui.separator();
-                        
-                        // Threshold controls
-                        ui.horizontal(|ui| {
-                            ui.label("Emotion threshold:");
-                            ui.add(egui::Slider::new(&mut self.emotion_threshold, 0.0..=0.5)
-                                .text("%")
-                                .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)));
-                            
-                            ui.separator();
-                            
-                            ui.label("Theme threshold:");
-                            ui.add(egui::Slider::new(&mut self.theme_threshold, 0.0..=0.6)
-                                .text("%")
-                                .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)));
-                        });
-                        
-                        ui.separator();
-                        
-                        // Per-chunk analysis
-                        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                            for analysis in &self.chunk_analyses {
-                                ui.collapsing(format!("Chunk {} Analysis", analysis.chunk_index + 1), |ui| {
-                                    // Show chunk text preview
-                                    if let Some(chunk_text) = self.chunks.get(analysis.chunk_index) {
-                                        let preview = if chunk_text.len() > 150 {
-                                            format!("{}...", &chunk_text[..150])
-                                        } else {
-                                            chunk_text.clone()
-                                        };
-                                        ui.label(format!("📝 Text: {}", preview));
-                                        ui.separator();
-                                    }
-                                    
-                                    // Sentiment
-                                    let sent = &analysis.sentiment;
-                                    ui.label(format!("😊 Sentiment: {} ({:.1}%)", 
-                                        sent.dominant(), 
-                                        sent.confidence() * 100.0
-                                    ));
-                                    ui.horizontal(|ui| {
-                                        ui.add(egui::ProgressBar::new(sent.positive)
-                                            .text(format!("Pos: {:.1}%", sent.positive * 100.0))
-                                            .fill(egui::Color32::GREEN));
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.add(egui::ProgressBar::new(sent.negative)
-                                            .text(format!("Neg: {:.1}%", sent.negative * 100.0))
-                                            .fill(egui::Color32::RED));
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.add(egui::ProgressBar::new(sent.neutral)
-                                            .text(format!("Neu: {:.1}%", sent.neutral * 100.0))
-                                            .fill(egui::Color32::GRAY));
-                                    });
-                                    
-                                    ui.separator();
-                                    
-                                    // Emotions
-                                    let emotions = analysis.emotion.top_emotions(self.emotion_threshold);
-                                    if !emotions.is_empty() {
-                                        ui.label(format!("🎭 Emotions (>{:.0}% threshold):", self.emotion_threshold * 100.0));
-                                        for (emotion, score) in emotions {
-                                            ui.label(format!("  • {}: {:.1}%", emotion, score * 100.0));
-                                        }
-                                    } else {
-                                        ui.label("🎭 Emotions: None above threshold");
-                                    }
-                                    
-                                    ui.separator();
-                                    
-                                    // Themes
-                                    let themes = analysis.themes.top_themes(self.theme_threshold);
-                                    if !themes.is_empty() {
-                                        ui.label(format!("🏷️ Themes (>{:.0}% threshold):", self.theme_threshold * 100.0));
-                                        for (theme, score) in themes {
-                                            ui.label(format!("  • {}: {:.1}%", theme, score * 100.0));
-                                        }
-                                    } else {
-                                        ui.label("🏷️ Themes: None above threshold");
-                                    }
-                                });
-                            }
-                        });
-                        
-                        ui.separator();
-                        if ui.button("🗑️ Clear Analysis").clicked() {
-                            self.chunk_analyses.clear();
-                            self.doc_analysis = None;
-                        }
-                    }
-                } else if self.model_loaded {
-                    ui.separator();
-                    ui.label("ℹ️ Select a text file to begin");
                 }
-            });
+            }
+            
+            // Status messages at bottom
+            ui.add_space(10.0);
+            
+            if let Some(msg) = &self.status_message {
+                ui.separator();
+                ui.colored_label(egui::Color32::LIGHT_GREEN, msg);
+            }
             
             if let Some(msg) = &self.error_message {
                 ui.separator();
-                let color = if msg.starts_with("✅") {
-                    egui::Color32::GREEN
-                } else {
-                    egui::Color32::RED
-                };
-                ui.colored_label(color, msg);
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(60, 30, 30))
+                    .inner_margin(8.0)
+                    .rounding(5.0)
+                    .show(ui, |ui| {
+                        ui.colored_label(egui::Color32::LIGHT_RED, msg);
+                    });
             }
         });
     }
