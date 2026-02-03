@@ -12,6 +12,17 @@ reqwest = { version = "0.12", features = ["json", "blocking"] }
 anyhow = "1.0"
 chrono = "0.4"
 
+# For embeddings via ONNX Runtime
+ort = { version = "2.0.0-rc.11", features = ["download-binaries"] }
+
+# Burn framework (for future custom models and utilities)
+burn = { version = "0.14", features = ["std"] }
+burn-ndarray = "0.14"
+
+# For CSV storage
+csv = "1.3"
+uuid = { version = "1.6", features = ["v4", "serde"] }
+
 [profile.release]
 opt-level = 3
 lto = true

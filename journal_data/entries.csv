@@ -1,0 +1,7 @@
+id,timestamp,user_text,sentiment,sentiment_score,emotions,ai_response
+1395013f-6a05-48f4-8f14-009ad2b701ac,2026-02-03T07:48:36.599646600+01:00,"i feeel lost
+",negative,0.85,"[""primary_emotion: sadness"",""secondary_emotion: none""]","It takes a lot of courage to acknowledge feeling lost and uncertain - it sounds like you're in a really tough spot right now. It's okay to feel sad when things don't feel clear or familiar. Can you tell me more about what specifically is making you feel this way? Is there something specific that's changed, or has it been building up over time?"
+id,timestamp,user_text,sentiment,sentiment_score,emotions,ai_response
+e47cfea4-5b1a-40a6-ab9f-5ae7ec5493e1,2026-02-03T18:18:00.643720800+01:00,hi i feel good today i got promoted at work,positive,0.9,"[""joy"",""pride""]","It sounds like you've made a significant shift from feeling lost to feeling empowered and confident in your personal and professional life. This sense of joy and pride is really shining through, and it's wonderful that you're acknowledging and celebrating your hard work.
+
+As you look back on these past experiences, I'm curious - how do you think the process of acknowledging and working with those feelings of being lost helped you prepare for this moment of triumph?"
